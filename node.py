@@ -6,16 +6,23 @@ import threading
 import urllib
 import uuid
 import urllib.request
+import time
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 
 lamport_clock = 0
+vector_clock = {
+    NODE_ID: 0,
+    **{peer.split(":")[0]: 0 for peer in PEERS}
+}
 
 messages = []
 seen_messages = set()
+pending_messages = []
 
 lock = threading.Lock()
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -45,45 +52,31 @@ class Handler(BaseHTTPRequestHandler):
 
         data = self.body()
 
-        # Create a new message
         if self.path == "/say":
             with lock:
                 lamport_clock += 1
+                vector_clock[NODE_ID] += 1
 
                 message = {
-                    "text": data["text"],
                     "id": str(uuid.uuid4()),
+                    "text": data["text"],
                     "from": NODE_ID,
-                    "lamport": lamport_clock
+                    "lamport": lamport_clock,
+                    "vc": vector_clock.copy()
                 }
 
                 seen_messages.add(message["id"])
+                pending_messages.append(message)
 
                 messages.append({
                     "text": message["text"],
                     "from": message["from"],
-                    "lamport": message["lamport"]
+                    "lamport": message["lamport"],
+                    "vc": message["vc"].copy()
                 })
-
-            # Forward to all peers
-            for peer in PEERS:
-                try:
-                    req = urllib.request.Request(
-                        f"http://{peer}/receive",
-                        data=json.dumps(message).encode(),
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-
-                    with urllib.request.urlopen(req, timeout=1):
-                        pass
-
-                except Exception as e:
-                    print(f"[{NODE_ID}] Send to {peer} failed: {e}", flush=True)
 
             return self.reply(200, {"ok": True})
 
-        # Receive an existing message
         if self.path == "/receive":
             with lock:
                 if data["id"] in seen_messages:
@@ -91,32 +84,24 @@ class Handler(BaseHTTPRequestHandler):
 
                 seen_messages.add(data["id"])
 
-                lamport_clock = max(
-                    lamport_clock,
-                    data["lamport"]
-                ) + 1
+                lamport_clock = max(lamport_clock, data["lamport"]) + 1
+
+                for node, value in data["vc"].items():
+                    vector_clock[node] = max(
+                        vector_clock.get(node, 0),
+                        value
+                    )
+
+                vector_clock[NODE_ID] += 1
+
+                pending_messages.append(data)
 
                 messages.append({
                     "text": data["text"],
                     "from": data["from"],
-                    "lamport": data["lamport"]
+                    "lamport": data["lamport"],
+                    "vc": data["vc"].copy()
                 })
-
-            # Forward to all peers
-            for peer in PEERS:
-                try:
-                    req = urllib.request.Request(
-                        f"http://{peer}/receive",
-                        data=json.dumps(data).encode(),
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-
-                    with urllib.request.urlopen(req, timeout=1):
-                        pass
-
-                except Exception as e:
-                    print(f"[{NODE_ID}] Forward to {peer} failed: {e}", flush=True)
 
             return self.reply(200, {"ok": True})
 
@@ -128,6 +113,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+    
+    
+def retry_messages():
+        while True:
+            with lock:
+                pending = list(pending_messages)
 
+            for message in pending:
+                for peer in PEERS:
+                    try:
+                        req = urllib.request.Request(
+                            f"http://{peer}/receive",
+                            data=json.dumps(message).encode(),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+
+                        urllib.request.urlopen(req, timeout=0.3).close()
+
+                    except Exception:
+                        pass
+
+            time.sleep(0.5)
+    
+threading.Thread(
+    target=retry_messages,
+    daemon=True
+).start()
+
+ThreadingHTTPServer(
+    ("0.0.0.0", 8000),
+    Handler
+).serve_forever()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
