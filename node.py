@@ -26,6 +26,13 @@ waiting_messages = []
 store = {}
 pending_store_updates = []
 
+balance = 1000
+
+snapshots = {}
+received_transfers = set()
+
+outgoing_events = []
+
 lock = threading.Lock()
 
 
@@ -57,6 +64,27 @@ class Handler(BaseHTTPRequestHandler):
                 versions = list(store.get(key, []))
 
             return self.reply(200, {"versions": versions})
+        
+        
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path[len("/snapshot/"):]
+
+            with lock:
+                snapshot = snapshots.get(sid)
+
+                if snapshot is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+
+                return self.reply(200, {
+                    "done": snapshot["done"],
+                    "balance": snapshot["balance"],
+                    "in_flight": snapshot["in_flight"]
+                })
+        
         return self.reply(404, {"error": "not implemented"})   
 
     
@@ -64,6 +92,38 @@ class Handler(BaseHTTPRequestHandler):
         global lamport_clock
 
         data = self.body()
+        
+        global balance
+
+        if self.path == "/transfer":
+            target = data["to"]
+            amount = data["amount"]
+
+            peer = next(
+                (p for p in PEERS if p.split(":")[0] == target),
+                None
+            )
+
+            if peer is None or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+
+            with lock:
+                if balance < amount:
+                    return self.reply(400, {"error": "insufficient balance"})
+
+                balance -= amount
+
+                outgoing_events.append({
+                    "path": "/transfer-receive",
+                    "body": {
+                        "id": str(uuid.uuid4()),
+                        "from": NODE_ID,
+                        "amount": amount
+                    },
+                    "pending": [peer]
+                })
+
+            return self.reply(200, {"ok": True})
 
         if self.path == "/say":
             with lock:
@@ -242,6 +302,90 @@ class Handler(BaseHTTPRequestHandler):
                     })
 
             return self.reply(200, {"ok": True})
+        
+        if self.path == "/transfer-receive":
+            with lock:
+                transfer_id = data["id"]
+
+                if transfer_id not in received_transfers:
+                    received_transfers.add(transfer_id)
+
+                    balance += data["amount"]
+                    sender = data["from"]
+
+                    for snapshot in snapshots.values():
+                        if sender in snapshot["recording"]:
+                            snapshot["in_flight"][sender].append(data["amount"])
+
+            return self.reply(200, {"ok": True})
+        
+        if self.path == "/snapshot":
+            sid = str(uuid.uuid4())
+
+            with lock:
+                snapshots[sid] = {
+                    "balance": balance,
+                    "in_flight": {
+                        peer.split(":")[0]: []
+                        for peer in PEERS
+                    },
+                    "recording": {
+                        peer.split(":")[0]
+                        for peer in PEERS
+                    },
+                    "done": False
+                }
+
+                for peer in PEERS:
+                    outgoing_events.append({
+                        "path": "/marker",
+                        "body": {
+                            "id": sid,
+                            "from": NODE_ID
+                        },
+                        "pending": [peer]
+                    })
+
+            return self.reply(200, {"id": sid})
+        
+        if self.path == "/marker":
+            sid = data["id"]
+            sender = data["from"]
+
+            with lock:
+                if sid not in snapshots:
+                    snapshots[sid] = {
+                        "balance": balance,
+                        "in_flight": {
+                            peer.split(":")[0]: []
+                            for peer in PEERS
+                        },
+                        "recording": {
+                            peer.split(":")[0]
+                            for peer in PEERS
+                            if peer.split(":")[0] != sender
+                        },
+                        "done": False
+                    }
+
+                    for peer in PEERS:
+                        outgoing_events.append({
+                            "path": "/marker",
+                            "body": {
+                                "id": sid,
+                                "from": NODE_ID
+                            },
+                            "pending": [peer]
+                        })
+
+                else:
+                    snapshots[sid]["recording"].discard(sender)
+
+                snapshots[sid]["done"] = (
+                    len(snapshots[sid]["recording"]) == 0
+                )
+
+            return self.reply(200, {"ok": True})
 
         return self.reply(404, {"error": "not implemented"})
 
@@ -301,44 +445,35 @@ class Handler(BaseHTTPRequestHandler):
 def retry_messages():
     while True:
         with lock:
-            messages_pending = list(pending_messages)
-            store_pending = list(pending_store_updates)
+            events_pending = list(outgoing_events)
 
-        # Retry message delivery
-        for message in messages_pending:
-            for peer in PEERS:
+        blocked = set()
+
+        for event in events_pending:
+            for peer in list(event["pending"]):
+                if peer in blocked:
+                    continue
+
                 try:
                     req = urllib.request.Request(
-                        f"http://{peer}/receive",
-                        data=json.dumps(message).encode(),
+                        f"http://{peer}{event['path']}",
+                        data=json.dumps(event["body"]).encode(),
                         headers={"Content-Type": "application/json"},
                         method="POST"
                     )
 
                     urllib.request.urlopen(req, timeout=0.3).close()
 
-                except Exception as e:
-                    print(f"Message error to {peer}: {e}", flush=True)
+                    with lock:
+                        if peer in event["pending"]:
+                            event["pending"].remove(peer)
 
-        # Retry store replication
-        for item in store_pending:
-            key = urllib.parse.quote(item["key"], safe="")
-
-            for peer in PEERS:
-                try:
-                    req = urllib.request.Request(
-                        f"http://{peer}/kv-replicate/{key}",
-                        data=json.dumps({
-                            "version": item["version"]
-                        }).encode(),
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-
-                    urllib.request.urlopen(req, timeout=0.3).close()
+                        if not event["pending"] and event in outgoing_events:
+                            outgoing_events.remove(event)
 
                 except Exception as e:
-                    print(f"Replication error to {peer}: {e}", flush=True)
+                    blocked.add(peer)
+                    print(f"Transfer/marker error to {peer}: {e}", flush=True)
 
         time.sleep(0.5)
     
