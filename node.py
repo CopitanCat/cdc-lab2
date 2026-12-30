@@ -20,6 +20,7 @@ vector_clock = {
 messages = []
 seen_messages = set()
 pending_messages = []
+waiting_messages = []
 
 lock = threading.Lock()
 
@@ -57,12 +58,19 @@ class Handler(BaseHTTPRequestHandler):
                 lamport_clock += 1
                 vector_clock[NODE_ID] += 1
 
+                seen = {}
+
+                for m in messages:
+                    sender = m["from"]
+                    seen[sender] = seen.get(sender, 0) + 1
+    
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport_clock,
-                    "vc": vector_clock.copy()
+                    "vc": vector_clock.copy(),
+                    "seen": seen
                 }
 
                 seen_messages.add(message["id"])
@@ -72,7 +80,8 @@ class Handler(BaseHTTPRequestHandler):
                     "text": message["text"],
                     "from": message["from"],
                     "lamport": message["lamport"],
-                    "vc": message["vc"].copy()
+                    "vc": message["vc"].copy(),
+                    "seen" : message["seen"].copy()
                 })
 
             return self.reply(200, {"ok": True})
@@ -81,11 +90,23 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if data["id"] in seen_messages:
                     return self.reply(200, {"ok": True})
+                
+                ready = True
+                                                
+                for node, count in data["seen"].items():
+                    recived = sum(1 for m in messages if m["from"] == node)
+                    if recived < count:
+                        ready = False
+                        break
+                if not ready:
+                    waiting_messages.append(data)
+                    return self.reply(200, {"ok": True})
 
                 seen_messages.add(data["id"])
 
                 lamport_clock = max(lamport_clock, data["lamport"]) + 1
 
+                
                 for node, value in data["vc"].items():
                     vector_clock[node] = max(
                         vector_clock.get(node, 0),
@@ -94,14 +115,58 @@ class Handler(BaseHTTPRequestHandler):
 
                 vector_clock[NODE_ID] += 1
 
-                pending_messages.append(data)
-
                 messages.append({
                     "text": data["text"],
                     "from": data["from"],
                     "lamport": data["lamport"],
-                    "vc": data["vc"].copy()
+                    "vc": data["vc"].copy(),
+                    "seen": data["seen"].copy()
                 })
+                
+                changed = True
+
+                while changed:
+                    changed = False
+
+                    for pending in waiting_messages[:]:
+                        ready = True
+
+                        for node, count in pending["seen"].items():
+                            received = sum(
+                                1 for m in messages if m["from"] == node
+                            )
+
+                            if received < count:
+                                ready = False
+                                break
+
+                        if ready:
+                            waiting_messages.remove(pending)
+                            seen_messages.add(pending["id"])
+
+                            lamport_clock = max(
+                                lamport_clock,
+                                pending["lamport"]
+                            ) + 1
+
+                            for node, value in pending["vc"].items():
+                                vector_clock[node] = max(
+                                    vector_clock.get(node, 0),
+                                    value
+                                )
+
+                            vector_clock[NODE_ID] += 1
+
+                            messages.append({
+                                "text": pending["text"],
+                                "from": pending["from"],
+                                "lamport": pending["lamport"],
+                                "vc": pending["vc"].copy(),
+                                "seen": pending["seen"].copy()
+                            })
+
+                            changed = True
+                                
 
             return self.reply(200, {"ok": True})
 
