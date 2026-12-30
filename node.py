@@ -100,7 +100,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/receive":
             with lock:
-                if data["id"] in seen_messages:
+                if data["id"] in seen_messages or any(
+                    m["id"] == data["id"] for m in waiting_messages
+                ):
                     return self.reply(200, {"ok": True})
                 
                 ready = True
@@ -113,8 +115,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not ready:
                     waiting_messages.append(data)
                     return self.reply(200, {"ok": True})
-
+                
                 seen_messages.add(data["id"])
+                pending_messages.append(data)
 
                 lamport_clock = max(lamport_clock, data["lamport"]) + 1
 
@@ -155,6 +158,7 @@ class Handler(BaseHTTPRequestHandler):
                         if ready:
                             waiting_messages.remove(pending)
                             seen_messages.add(pending["id"])
+                            pending_messages.append(pending)
 
                             lamport_clock = max(
                                 lamport_clock,
@@ -295,29 +299,48 @@ class Handler(BaseHTTPRequestHandler):
     
     
 def retry_messages():
-        while True:
-            with lock:
-                store_pending = list(pending_store_updates)
+    while True:
+        with lock:
+            messages_pending = list(pending_messages)
+            store_pending = list(pending_store_updates)
 
-            for item in store_pending:
-                key = urllib.parse.quote(item["key"], safe="")
+        # Retry message delivery
+        for message in messages_pending:
+            for peer in PEERS:
+                try:
+                    req = urllib.request.Request(
+                        f"http://{peer}/receive",
+                        data=json.dumps(message).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
 
-                for peer in PEERS:
-                    try:
-                        req = urllib.request.Request(
-                            f"http://{peer}/kv-replicate/{key}",
-                            data=json.dumps({
-                                "version": item["version"]
-                            }).encode(),
-                            headers={"Content-Type": "application/json"},
-                            method="POST"
-                        )
+                    urllib.request.urlopen(req, timeout=0.3).close()
 
-                        urllib.request.urlopen(req, timeout=0.3).close()
+                except Exception as e:
+                    print(f"Message error to {peer}: {e}", flush=True)
 
-                    except Exception as e:
-                        print(f"Replication error to {peer}: {e}", flush=True)
-            time.sleep(0.5)
+        # Retry store replication
+        for item in store_pending:
+            key = urllib.parse.quote(item["key"], safe="")
+
+            for peer in PEERS:
+                try:
+                    req = urllib.request.Request(
+                        f"http://{peer}/kv-replicate/{key}",
+                        data=json.dumps({
+                            "version": item["version"]
+                        }).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+
+                    urllib.request.urlopen(req, timeout=0.3).close()
+
+                except Exception as e:
+                    print(f"Replication error to {peer}: {e}", flush=True)
+
+        time.sleep(0.5)
     
 threading.Thread(
     target=retry_messages,
