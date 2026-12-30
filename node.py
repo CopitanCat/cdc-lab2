@@ -177,7 +177,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, {"ok": True})
                 
                 seen_messages.add(data["id"])
-                pending_messages.append(data)
 
                 lamport_clock = max(lamport_clock, data["lamport"]) + 1
 
@@ -218,7 +217,6 @@ class Handler(BaseHTTPRequestHandler):
                         if ready:
                             waiting_messages.remove(pending)
                             seen_messages.add(pending["id"])
-                            pending_messages.append(pending)
 
                             lamport_clock = max(
                                 lamport_clock,
@@ -444,6 +442,7 @@ class Handler(BaseHTTPRequestHandler):
     
 def retry_messages():
     while True:
+        # Part 6: transfers and snapshot markers
         with lock:
             events_pending = list(outgoing_events)
 
@@ -461,7 +460,6 @@ def retry_messages():
                         headers={"Content-Type": "application/json"},
                         method="POST"
                     )
-
                     urllib.request.urlopen(req, timeout=0.3).close()
 
                     with lock:
@@ -471,9 +469,44 @@ def retry_messages():
                         if not event["pending"] and event in outgoing_events:
                             outgoing_events.remove(event)
 
-                except Exception as e:
+                except Exception:
                     blocked.add(peer)
-                    print(f"Transfer/marker error to {peer}: {e}", flush=True)
+
+        # Part 1–3: messages
+        with lock:
+            messages_to_send = list(pending_messages)
+
+        for message in messages_to_send:
+            for peer in PEERS:
+                try:
+                    req = urllib.request.Request(
+                        f"http://{peer}/receive",
+                        data=json.dumps(message).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    urllib.request.urlopen(req, timeout=0.3).close()
+                except Exception:
+                    pass
+
+        # Part 4: KV updates
+        with lock:
+            updates_to_send = list(pending_store_updates)
+
+        for update in updates_to_send:
+            key = urllib.parse.quote(update["key"], safe="")
+
+            for peer in PEERS:
+                try:
+                    req = urllib.request.Request(
+                        f"http://{peer}/kv-replicate/{key}",
+                        data=json.dumps({"version": update["version"]}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    urllib.request.urlopen(req, timeout=0.3).close()
+                except Exception:
+                    pass
 
         time.sleep(0.5)
     
